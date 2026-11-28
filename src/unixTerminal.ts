@@ -14,7 +14,8 @@ import { assign, loadNativeModule } from './utils';
 
 const native = loadNativeModule('pty');
 const pty: IUnixNative = native.module;
-let helperPath = native.dir + '/spawn-helper';
+const SPAWN_HELPER_NAME = 'spawn-helper';
+let helperPath = `${native.dir}/${SPAWN_HELPER_NAME}`;
 helperPath = path.resolve(__dirname, helperPath);
 helperPath = helperPath.replace('app.asar', 'app.asar.unpacked');
 helperPath = helperPath.replace('node_modules.asar', 'node_modules.asar.unpacked');
@@ -258,7 +259,10 @@ export class UnixTerminal extends Terminal {
   public get process(): string {
     if (process.platform === 'darwin') {
       const title = pty.process(this._fd);
-      return (title !== 'kernel_task' && title !== 'spawn_helper') ? title : this._file;
+      if (title === 'kernel_task' || title === 'spawn_helper' || title === SPAWN_HELPER_NAME) {
+        return this._file;
+      }
+      return title;
     }
 
     return pty.process(this._fd, this._pty) || this._file;

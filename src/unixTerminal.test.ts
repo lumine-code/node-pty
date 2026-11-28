@@ -10,6 +10,7 @@ import * as tty from 'tty';
 import * as fs from 'fs';
 import { constants } from 'os';
 import { pollUntil } from './testUtils.test';
+import { loadNativeModule } from './utils';
 import { pid } from 'process';
 import type { UnixTerminal as UnixTerminalType } from './unixTerminal';
 
@@ -289,6 +290,18 @@ if (process.platform !== 'win32') {
         });
       }
       if (process.platform === 'darwin') {
+        it('should hide the native spawn helper until it runs the requested process', () => {
+          const term: UnixTerminalType = Object.create(UnixTerminal.prototype);
+          Object.defineProperty(term, '_fd', { value: 1 });
+          Object.defineProperty(term, '_file', { value: '/bin/echo' });
+          const foreground = spyOn(loadNativeModule('pty').module, 'process');
+          for (const title of ['spawn-helper', 'spawn_helper', 'kernel_task']) {
+            foreground.and.returnValue(title);
+            assert.strictEqual(term.process, '/bin/echo');
+          }
+          foreground.and.returnValue('Python');
+          assert.strictEqual(term.process, 'Python');
+        });
         it('should return the name of the process', (done) => {
           const term = new UnixTerminal('/bin/echo');
           assert.strictEqual(term.process, '/bin/echo');
