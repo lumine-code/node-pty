@@ -6,7 +6,6 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { fork } from 'child_process';
 import { Socket } from 'net';
 import { ArgvOrCommandLine } from './types';
 import { ConoutConnection, IConoutConnection } from './windowsConoutConnection';
@@ -30,7 +29,7 @@ export interface IWindowsPtyAgentOptions {
 
 const defaultWindowsPtyAgentOptions: IWindowsPtyAgentOptions = {
   connectionTimeout: CONNECTION_TIMEOUT,
-  conoutConnectionFactory: (conoutPipeName, useConptyDll) => new ConoutConnection(conoutPipeName, useConptyDll)
+  conoutConnectionFactory: conoutPipeName => new ConoutConnection(conoutPipeName)
 };
 
 /**
@@ -44,10 +43,15 @@ export class WindowsPtyAgent {
   private _connectionTimeout: NodeJS.Timeout | undefined;
   private _exitCode: number | undefined;
   private _isClosed: boolean = false;
+  private _nativeClosed = false;
+  private _outSocketClosed = false;
+  private _exitEmitted = false;
   private _conoutSocketWorker: IConoutConnection;
 
   private _onError = new EventEmitter2<Error>();
   public get onError(): IEvent<Error> { return this._onError.event; }
+  private _onExit = new EventEmitter2<number>();
+  public get onExit(): IEvent<number> { return this._onExit.event; }
 
   private _fd: any;
   private _pty: number;
@@ -59,7 +63,7 @@ export class WindowsPtyAgent {
   public get innerPid(): number { return this._innerPid; }
   public get pty(): number { return this._pty; }
 
-  private _pendingPtyInfo: { pty: number, commandLine: string, cwd: string, env: string[] } | undefined;
+  private _pendingPtyInfo: { commandLine: string, cwd: string, env: string[] } | undefined;
 
   constructor(
     file: string,
@@ -85,7 +89,7 @@ export class WindowsPtyAgent {
     const commandLine = argsToCommandLine(file, args);
 
     // Open pty session.
-    const term: IConptyProcess = conptyNative.startProcess(file, cols, rows, debug, this._generatePipeName(), conptyInheritCursor, this._useConptyDll);
+    const term = this._ptyNative.startProcess(file, cols, rows, debug, this._generatePipeName(), conptyInheritCursor, this._useConptyDll);
 
     // Not available on windows.
     this._fd = term.fd;
@@ -101,10 +105,27 @@ export class WindowsPtyAgent {
     // We must wait for the worker to connect before calling conptyNative.connect()
     // to avoid blocking the Node.js event loop in ConnectNamedPipe.
     // See https://github.com/microsoft/node-pty/issues/763
-    this._conoutSocketWorker = options.conoutConnectionFactory(term.conout, this._useConptyDll);
+    let inputFd: number | undefined;
+    let inputSocket: Socket | undefined;
+    try {
+      inputFd = fs.openSync(term.conin, 'w');
+      inputSocket = new Socket({ fd: inputFd, readable: false, writable: true });
+      inputSocket.setEncoding('utf8');
+      this._inSocket = inputSocket;
+      this._conoutSocketWorker = options.conoutConnectionFactory(term.conout, this._useConptyDll);
+    } catch (error) {
+      if (inputSocket) {
+        inputSocket.destroy();
+      } else if (inputFd !== undefined) {
+        fs.closeSync(inputFd);
+      }
+      this._outSocket.destroy();
+      this._closeNative();
+      throw error;
+    }
 
     // Store pending connection info - we'll complete the connection when worker is ready
-    this._pendingPtyInfo = { pty: this._pty, commandLine, cwd, env };
+    this._pendingPtyInfo = { commandLine, cwd, env };
 
     // Never call connect() before the worker is ready, as ConnectNamedPipe
     // would block the Node.js event loop while waiting for the output client.
@@ -112,73 +133,61 @@ export class WindowsPtyAgent {
       this._failPtyConnection(new Error('Timed out waiting for ConPTY output worker'));
     }, options.connectionTimeout);
 
-    this._conoutSocketWorker.onReady(() => {
-      if (!this._pendingPtyInfo) {
-        return;
-      }
-      this._clearConnectionTimeout();
-      this._conoutSocketWorker.connectSocket(this._outSocket);
-      // Now that the worker has connected to the output pipe, we can safely call
-      // conptyNative.connect() which calls ConnectNamedPipe - it won't block because
-      // the client (worker) is already connected
-      this._completePtyConnection();
-    });
-    this._conoutSocketWorker.onError(error => this._failPtyConnection(error));
-    this._outSocket.on('connect', () => {
+    const onSocketConnectError = (error: Error): void => this._failPtyConnection(error);
+    this._outSocket.on('error', onSocketConnectError);
+    this._outSocket.once('connect', () => {
+      this._outSocket.removeListener('error', onSocketConnectError);
       this._outSocket.emit('ready_datapipe');
     });
-
-    const inSocketFD = fs.openSync(term.conin, 'w');
-    this._inSocket = new Socket({
-      fd: inSocketFD,
-      readable: false,
-      writable: true
-    });
-    this._inSocket.setEncoding('utf8');
     // The output channel owns the worker's lifetime. Retire it only after the
     // final output has drained, including natural process exits and kills that
     // produce no further data. Closing also releases the remaining input end.
     this._outSocket.once('close', () => {
+      this._outSocketClosed = true;
+      clearTimeout(this._closeTimeout);
       this._inSocket.destroy();
+      if (!this._outSocket.readableEnded) {
+        this.kill();
+      }
       this._conoutSocketWorker.dispose();
+      this._finishExit();
     });
+
+    this._conoutSocketWorker.onError(error => this._failPtyConnection(error));
+    this._conoutSocketWorker.onReady(() => this._completePtyConnection());
   }
 
   private _completePtyConnection(): void {
     if (!this._pendingPtyInfo) {
       return;
     }
-    this._clearConnectionTimeout();
-    const { pty, commandLine, cwd, env } = this._pendingPtyInfo;
+    const { commandLine, cwd, env } = this._pendingPtyInfo;
     this._pendingPtyInfo = undefined;
-
+    this._clearConnectionTimeout();
     try {
-      const connect = conptyNative.connect(pty, commandLine, cwd, env, this._useConptyDll, c => this._$onProcessExit(c));
+      this._conoutSocketWorker.connectSocket(this._outSocket);
+      if (this._isClosed) {
+        return;
+      }
+      // The worker has connected to the native output pipe, so this should not
+      // block waiting for a client in ConnectNamedPipe.
+      const connect = this._ptyNative.connect(this._pty, commandLine, cwd, env, this._useConptyDll, c => this._$onProcessExit(c));
       this._innerPid = connect.pid;
     } catch (err) {
-      // connect() runs from the conout worker's onReady callback, so a throw
-      // here would otherwise surface as an
-      // uncaughtException with no way for the consumer to observe it.
-      this._isClosed = true;
       const code = /error code: (\d+)/.exec((err as Error).message)?.[1];
-      this._exitCode = code ? parseInt(code, 10) : -1;
-      try { this._ptyNative.kill(this._pty, this._useConptyDll); } catch { /* already gone */ }
-      this._conoutSocketWorker.dispose();
-      this._inSocket.destroy();
-      this._outSocket.destroy();
-      this._onError.fire(err as Error);
+      this._failPtyConnection(err as Error, code ? parseInt(code, 10) : -1);
     }
   }
 
-  private _failPtyConnection(error: Error): void {
-    if (!this._pendingPtyInfo) {
+  private _failPtyConnection(error: Error, exitCode: number = -1): void {
+    if (this._isClosed) {
       return;
     }
     this._clearConnectionTimeout();
     this._pendingPtyInfo = undefined;
     this._isClosed = true;
-    this._exitCode = -1;
-    try { this._ptyNative.kill(this._pty, this._useConptyDll); } catch { /* already gone */ }
+    this._exitCode = exitCode;
+    this._closeNative();
     this._conoutSocketWorker.dispose();
     this._inSocket.destroy();
     this._outSocket.destroy();
@@ -193,14 +202,14 @@ export class WindowsPtyAgent {
   }
 
   public resize(cols: number, rows: number): void {
-    if (this._isClosed || this._exitCode !== undefined) {
+    if (this._isClosed) {
       throw new Error('Cannot resize a pty that has already exited');
     }
     this._ptyNative.resize(this._pty, cols, rows, this._useConptyDll);
   }
 
   public clear(): void {
-    if (this._isClosed || this._exitCode !== undefined) {
+    if (this._isClosed) {
       return;
     }
     this._ptyNative.clear(this._pty, this._useConptyDll);
@@ -208,7 +217,7 @@ export class WindowsPtyAgent {
 
   /** Sends the host HWND to ConPTY before connection or after a window move. */
   public setParentWindow(handle: Buffer): boolean {
-    if (this._isClosed || this._exitCode !== undefined) {
+    if (this._isClosed) {
       return false;
     }
     return this._ptyNative.reparent(this._pty, handle, this._useConptyDll);
@@ -219,61 +228,36 @@ export class WindowsPtyAgent {
       return;
     }
     this._isClosed = true;
-    // Prevent deferred connection from completing after kill
-    const wasPending = this._pendingPtyInfo !== undefined;
+    // Retire the startup request before closing its pipes or native handles.
     this._clearConnectionTimeout();
     this._pendingPtyInfo = undefined;
+    this._inSocket.destroy();
 
-    // No process can supply an exit callback or final output before connect.
-    if (wasPending) {
-      this._ptyNative.kill(this._pty, this._useConptyDll);
+    if (this._innerPid === 0) {
       this._conoutSocketWorker.dispose();
-      this._inSocket.destroy();
       this._outSocket.destroy();
-      return;
-    }
-
-    // Tell the agent to kill the pty, this releases handles to the process
-    if (!this._useConptyDll) {
-      this._inSocket.readable = false;
-      this._outSocket.readable = false;
-      // The helper attaches asynchronously using the shell PID. Keep its
-      // console alive until that snapshot is collected; closing it first can
-      // retire the shell before AttachConsole has reached the target.
-      this._getConsoleProcessList().then(consoleProcessList => {
-        consoleProcessList.forEach((pid: number) => {
-          try {
-            process.kill(pid);
-          } catch (e) {
-            // Ignore if process cannot be found (kill ESRCH error)
-          }
-        });
-      }, () => {
-        // A failed lookup must still release the native console below.
-      }).finally(() => this._ptyNative.kill(this._pty, this._useConptyDll));
     } else {
-      // Close the input write handle to signal the end of session.
-      this._inSocket.destroy();
-      this._ptyNative.kill(this._pty, this._useConptyDll);
+      // Older versions of ConPTY wait for output to drain while closing.
+      this._outSocket.resume();
     }
+    this._closeNative();
   }
 
-  private _getConsoleProcessList(): Promise<number[]> {
-    if (this._innerPid <= 0) {
-      return Promise.resolve([]);
+  private _closeNative(): void {
+    if (this._nativeClosed) {
+      return;
     }
-    return new Promise<number[]>(resolve => {
-      const agent = fork(path.join(__dirname, 'conpty_console_list_agent'), [ this._innerPid.toString() ]);
-      agent.on('message', (message: { consoleProcessList: number[] }) => {
-        clearTimeout(timeout);
-        resolve(message.consoleProcessList);
-      });
-      const timeout = setTimeout(() => {
-        // Something went wrong, just send back the shell PID
-        agent.kill();
-        resolve([ this._innerPid ]);
-      }, 5000);
-    });
+    this._nativeClosed = true;
+    this._ptyNative.kill(this._pty, this._useConptyDll);
+  }
+
+  private _finishExit(): void {
+    if (this._exitEmitted || !this._outSocketClosed || (this._innerPid !== 0 && this._exitCode === undefined)) {
+      return;
+    }
+    this._exitEmitted = true;
+    this._closeNative();
+    this._onExit.fire(this._exitCode ?? 0);
   }
 
   public get exitCode(): number | undefined {
@@ -288,12 +272,16 @@ export class WindowsPtyAgent {
    * Triggered from the native side when a contpy process exits.
    */
   private _$onProcessExit(exitCode: number): void {
+    if (this._exitCode !== undefined) {
+      return;
+    }
     this._isClosed = true;
     this._exitCode = exitCode;
-    if (!this._useConptyDll) {
+    if (!this._useConptyDll && !this._outSocketClosed) {
       this._flushDataAndCleanUp();
       this._outSocket.on('data', () => this._flushDataAndCleanUp());
     }
+    this._finishExit();
   }
 
   private _flushDataAndCleanUp(): void {

@@ -78,12 +78,6 @@
             },
           ],
         },
-        {
-          'target_name': 'conpty_console_list',
-          'sources' : [
-            'src/win/conpty_console_list.cc'
-          ],
-        }
       ]
     }, { # OS!="win"
       'targets': [

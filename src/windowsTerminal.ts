@@ -16,7 +16,8 @@ const DEFAULT_NAME = 'Windows Shell';
 
 export class WindowsTerminal extends Terminal {
   private _isReady: boolean;
-  private _deferreds: Array<{ run: () => void }>;
+  private _isClosing = false;
+  private _deferreds: Array<() => void>;
   private _agent: WindowsPtyAgent;
 
   constructor(file?: string, args?: ArgvOrCommandLine, opt?: IWindowsPtyForkOptions) {
@@ -47,14 +48,14 @@ export class WindowsTerminal extends Terminal {
     // Functions that need to run after `ready` event is emitted.
     this._deferreds = [];
 
-    // Create new termal.
+    // Create the pseudoconsole before the output worker connects.
     this._agent = new WindowsPtyAgent(file, args, parsedEnv, cwd, this._cols, this._rows, false, opt.useConptyDll, opt.conptyInheritCursor);
     this._socket = this._agent.outSocket;
-    // The socket 'close' handler that drives 'exit' is only attached after
-    // ready_datapipe, which never fires when connect() fails.
-    this._agent.onError(() => {
+    this._agent.onExit(exitCode => {
+      this._isClosing = true;
+      this._deferreds = [];
       this._close();
-      this.emit('exit', this._agent.exitCode);
+      this.emit('exit', exitCode);
     });
 
     // Not available until `ready` event emitted.
@@ -70,30 +71,21 @@ export class WindowsTerminal extends Terminal {
 
       // Run deferreds and set ready state once the first data event is received.
       this._socket.once('data', () => {
-        // Wait until the first data event is fired then we can run deferreds.
-        if (!this._isReady) {
-          // Terminal is now ready and we can avoid having to defer method
-          // calls.
-          this._isReady = true;
-
-          // Execute all deferred methods
-          this._deferreds.forEach(fn => {
-            // NB! In order to ensure that `this` has all its references
-            // updated any variable that need to be available in `this` before
-            // the deferred is run has to be declared above this forEach
-            // statement.
-            fn.run();
-          });
-
-          // Reset
-          this._deferreds = [];
+        this._isReady = true;
+        const deferreds = this._deferreds;
+        this._deferreds = [];
+        for (const run of deferreds) {
+          if (this._isClosing || this._agent.exitCode !== undefined) {
+            break;
+          }
+          run();
         }
       });
 
       // Shutdown if `error` event is emitted.
       this._socket.on('error', err => {
         // Close terminal session.
-        this._close();
+        this.kill();
 
         // EIO, happens when someone closes our child process: the only process
         // in the terminal.
@@ -107,12 +99,6 @@ export class WindowsTerminal extends Terminal {
         if (this.listeners('error').length < 2) {
           throw err;
         }
-      });
-
-      // Cleanup after the socket is closed.
-      this._socket.on('close', () => {
-        this.emit('exit', this._agent.exitCode);
-        this._close();
       });
 
     });
@@ -150,6 +136,9 @@ export class WindowsTerminal extends Terminal {
     if (cols <= 0 || rows <= 0 || isNaN(cols) || isNaN(rows) || cols === Infinity || rows === Infinity) {
       throw new Error('resizing must be done using positive cols and rows');
     }
+    if (this._isClosing) {
+      throw new Error('Cannot resize a pty that has already exited');
+    }
     this._deferNoArgs(() => {
       this._agent.resize(cols, rows);
       this._cols = cols;
@@ -170,22 +159,28 @@ export class WindowsTerminal extends Terminal {
   }
 
   public destroy(): void {
-    this._deferNoArgs(() => {
-      this.kill();
-    });
+    this.kill();
   }
 
   public kill(signal?: string): void {
-    this._deferNoArgs(() => {
-      if (signal) {
-        throw new Error('Signals not supported on windows.');
-      }
-      this._close();
-      this._agent.kill();
-    });
+    if (signal) {
+      throw new Error('Signals not supported on windows.');
+    }
+    if (this._isClosing) {
+      return;
+    }
+    this._isClosing = true;
+    this._deferreds = [];
+    this._writable = false;
+    this.write = () => {};
+    this.end = () => {};
+    this._agent.kill();
   }
 
-  private _deferNoArgs<A>(deferredFn: () => void): void {
+  private _deferNoArgs(deferredFn: () => void): void {
+    if (this._isClosing) {
+      return;
+    }
     // If the terminal is ready, execute.
     if (this._isReady) {
       deferredFn.call(this);
@@ -193,22 +188,11 @@ export class WindowsTerminal extends Terminal {
     }
 
     // Queue until terminal is ready.
-    this._deferreds.push({
-      run: () => deferredFn.call(this)
-    });
+    this._deferreds.push(() => deferredFn.call(this));
   }
 
   private _defer<A>(deferredFn: (arg: A) => void, arg: A): void {
-    // If the terminal is ready, execute.
-    if (this._isReady) {
-      deferredFn.call(this, arg);
-      return;
-    }
-
-    // Queue until terminal is ready.
-    this._deferreds.push({
-      run: () => deferredFn.call(this, arg)
-    });
+    this._deferNoArgs(() => deferredFn.call(this, arg));
   }
 
   public get process(): string { return this._name; }

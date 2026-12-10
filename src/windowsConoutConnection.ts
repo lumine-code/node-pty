@@ -46,10 +46,7 @@ export class ConoutConnection implements IConoutConnection {
   private _onError = new EventEmitter2<Error>();
   public get onError(): IEvent<Error> { return this._onError.event; }
 
-  constructor(
-    private _conoutPipeName: string,
-    private _useConptyDll: boolean
-  ) {
+  constructor(private _conoutPipeName: string) {
     const workerData: IWorkerData = {
       conoutPipeName: _conoutPipeName
     };
@@ -58,6 +55,9 @@ export class ConoutConnection implements IConoutConnection {
     this._worker.on('message', (message: ConoutWorkerMessage) => {
       switch (message) {
         case ConoutWorkerMessage.READY:
+          if (this._isDisposed || this._isReady) {
+            return;
+          }
           this._isReady = true;
           this._onReady.fire();
           return;
@@ -66,19 +66,19 @@ export class ConoutConnection implements IConoutConnection {
       }
     });
     this._worker.on('error', error => {
-      if (!this._isDisposed && !this._isReady) {
+      if (!this._isDisposed) {
         this._onError.fire(error);
       }
     });
     this._worker.on('exit', code => {
-      if (!this._isDisposed && !this._isReady) {
-        this._onError.fire(new Error(`Conout worker exited before connecting (code ${code})`));
+      if (!this._isDisposed) {
+        this._onError.fire(new Error(`Conout worker exited unexpectedly (code ${code})`));
       }
     });
   }
 
   dispose(): void {
-    if (!this._useConptyDll && this._isDisposed) {
+    if (this._isDisposed) {
       return;
     }
     this._isDisposed = true;

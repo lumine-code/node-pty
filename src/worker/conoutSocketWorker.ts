@@ -13,10 +13,12 @@ conoutSocket.setEncoding('utf8');
 conoutSocket.connect(conoutPipeName, () => {
   const server = createServer(workerSocket => {
     conoutSocket.pipe(workerSocket);
+    // Keep draining native output if the main thread closes its socket first.
+    workerSocket.once('close', () => conoutSocket.resume());
   });
-  server.listen(getWorkerPipeName(conoutPipeName));
-  if (!parentPort) {
+  const port = parentPort;
+  if (!port) {
     throw new Error('worker_threads parentPort is null');
   }
-  parentPort.postMessage(ConoutWorkerMessage.READY);
+  server.listen(getWorkerPipeName(conoutPipeName), () => port.postMessage(ConoutWorkerMessage.READY));
 });

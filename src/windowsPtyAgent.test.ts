@@ -133,49 +133,28 @@ if (process.platform === 'win32') {
   });
 
   describe('WindowsPtyAgent', () => {
-    describe('system console shutdown ordering', () => {
-      function fakeConnectedAgent(lookup: Promise<number[]>): any {
-        // Exercise ordering only: this fixture owns no console, native handle,
-        // process or socket and never enumerates or signals a real process.
-        const term: any = Object.create(WindowsPtyAgent.prototype);
-        term._isClosed = false;
-        term._useConptyDll = false;
-        term._pendingPtyInfo = undefined;
-        term._connectionTimeout = undefined;
-        term._inSocket = { readable: true };
-        term._outSocket = { readable: true };
-        term._pty = 1;
-        term._ptyNative = { kill: jasmine.createSpy('native close') };
-        term._getConsoleProcessList = jasmine.createSpy('console lookup').and.returnValue(lookup);
-        return term;
-      }
+    it('closes a connected system console through its native session handle once', () => {
+      // This fixture owns no console or process. Stub both legacy operations
+      // so a regression cannot enumerate or signal any host process.
+      const lookup = jasmine.createSpy('console lookup').and.resolveTo([]);
+      const signalProcess = spyOn(process, 'kill').and.stub();
+      const nativeKill = jasmine.createSpy('native close');
+      const term: any = Object.create(WindowsPtyAgent.prototype);
+      term._isClosed = false;
+      term._useConptyDll = false;
+      term._innerPid = 123;
+      term._inSocket = { readable: true, destroy: jasmine.createSpy('input close') };
+      term._outSocket = { readable: true, resume: jasmine.createSpy('output drain') };
+      term._pty = 1;
+      term._ptyNative = { kill: nativeKill };
+      term._getConsoleProcessList = lookup;
 
-      it('keeps the console alive until the process snapshot has completed', async () => {
-        let resolveLookup!: (value: number[]) => void;
-        const lookup = new Promise<number[]>(resolve => { resolveLookup = resolve; });
-        const term = fakeConnectedAgent(lookup);
-        term.kill();
-        term.kill();
-        assert.strictEqual(term._isClosed, true);
-        assert.strictEqual(term._getConsoleProcessList.calls.count(), 1);
-        assert.strictEqual(term._ptyNative.kill.calls.count(), 0);
-        resolveLookup([]);
-        await pollUntil(() => term._ptyNative.kill.calls.count() === 1, 10, 1000);
-        assert.deepStrictEqual(term._ptyNative.kill.calls.allArgs(), [[1, false]]);
-        term.kill();
-        assert.strictEqual(term._ptyNative.kill.calls.count(), 1);
-      });
+      term.kill();
+      term.kill();
 
-      it('still closes the console once when snapshot collection fails', async () => {
-        let rejectLookup!: (error: Error) => void;
-        const lookup = new Promise<number[]>((resolve, reject) => { void resolve; rejectLookup = reject; });
-        const term = fakeConnectedAgent(lookup);
-        term.kill();
-        assert.strictEqual(term._ptyNative.kill.calls.count(), 0);
-        rejectLookup(new Error('test-owned lookup failure'));
-        await pollUntil(() => term._ptyNative.kill.calls.count() === 1, 10, 1000);
-        assert.deepStrictEqual(term._ptyNative.kill.calls.allArgs(), [[1, false]]);
-      });
+      assert.deepStrictEqual(nativeKill.calls.allArgs(), [[1, false]]);
+      assert.strictEqual(lookup.calls.count(), 0);
+      assert.strictEqual(signalProcess.calls.count(), 0);
     });
 
     [false, true].forEach(useConptyDll => {
@@ -296,15 +275,16 @@ if (process.platform === 'win32') {
           term.outSocket.on('data', data => output += data);
           try {
             await new Promise<void>((resolve, reject) => {
-              term.outSocket.once('close', resolve);
+              term.onExit(() => resolve());
               term.onError(reject);
             });
             assert.ok(output.includes('lifecycle-final-marker'), output);
             assert.strictEqual(term.exitCode, 37);
+            assert.deepStrictEqual(kill.calls.allArgs(), [[term.pty, useConptyDll]]);
             term.kill();
             term.kill();
             term.clear();
-            assert.strictEqual(kill.calls.count(), 0);
+            assert.strictEqual(kill.calls.count(), 1);
             assert.throws(() => term.resize(90, 40), /Cannot resize a pty that has already exited/);
           } finally {
             term.kill();

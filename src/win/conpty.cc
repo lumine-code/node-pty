@@ -21,6 +21,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <Windows.h>
 #include <strsafe.h>
@@ -45,13 +46,53 @@ typedef decltype(&ConptyReparentPseudoConsole) PFNREPARENTPSEUDOCONSOLE;
 
 struct pty_baton {
   int id;
-  HANDLE hIn;
-  HANDLE hOut;
-  HPCON hpc;
-
+  HANDLE hIn = nullptr;
+  HANDLE hOut = nullptr;
+  HPCON hpc = nullptr;
   HANDLE hShell = nullptr;
+  PFNCLOSEPSEUDOCONSOLE closeConsole = nullptr;
 
-  pty_baton(int _id, HANDLE _hIn, HANDLE _hOut, HPCON _hpc) : id(_id), hIn(_hIn), hOut(_hOut), hpc(_hpc) {};
+  explicit pty_baton(int id) : id(id) {}
+
+  void closePipes() {
+    for (HANDLE* pipe : { &hIn, &hOut }) {
+      if (*pipe != nullptr && *pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(*pipe);
+      }
+      *pipe = nullptr;
+    }
+  }
+};
+
+// On older Windows versions closing ConPTY waits for the output to drain.
+// The main event loop must remain available to consume the worker's output.
+class CloseConptyWorker : public Napi::AsyncWorker {
+public:
+  CloseConptyWorker(Napi::Env env, pty_baton& baton)
+    : Napi::AsyncWorker(env, "CloseConpty"), _close(baton.closeConsole), _hpc(std::exchange(baton.hpc, nullptr)) {
+    // Let a shell still initializing finish terminating before closing its
+    // console. Closing first can display an initialization failure dialog.
+    if (baton.hShell && TerminateProcess(baton.hShell, 1)) {
+      DuplicateHandle(GetCurrentProcess(), baton.hShell, GetCurrentProcess(), &_shell, SYNCHRONIZE, FALSE, 0);
+    }
+  }
+
+  ~CloseConptyWorker() override { Execute(); }
+
+  void Execute() override {
+    if (_shell != nullptr) {
+      WaitForSingleObject(_shell, INFINITE);
+      CloseHandle(std::exchange(_shell, nullptr));
+    }
+    if (_hpc != nullptr) {
+      _close(std::exchange(_hpc, nullptr));
+    }
+  }
+
+private:
+  PFNCLOSEPSEUDOCONSOLE _close;
+  HPCON _hpc;
+  HANDLE _shell = nullptr;
 };
 
 static std::vector<std::unique_ptr<pty_baton>> ptyHandles;
@@ -71,60 +112,70 @@ static pty_baton* get_pty_baton(const std::lock_guard<std::mutex>&, int id) {
 }
 
 struct ExitEvent {
-  int exit_code = 0;
+  DWORD exit_code = 0;
 };
 
+static void CallExitCallback(Napi::Env env, Napi::Function cb, void*, ExitEvent* exitEvent) {
+  std::unique_ptr<ExitEvent> event(exitEvent);
+  if (env != nullptr && !cb.IsEmpty()) {
+    cb.Call({Napi::Number::New(env, static_cast<int32_t>(event->exit_code))});
+  }
+}
+
 void SetupExitCallback(Napi::Env env, Napi::Function cb, pty_baton* baton) {
-  std::thread *th = new std::thread;
+  auto thread = std::make_unique<std::thread>();
+  auto* th = thread.get();
   // Don't use Napi::AsyncWorker which is limited by UV_THREADPOOL_SIZE.
-  auto tsfn = Napi::ThreadSafeFunction::New(
+  auto tsfn = Napi::TypedThreadSafeFunction<void, ExitEvent, CallExitCallback>::New(
       env,
       cb,                           // JavaScript function called asynchronously
       "SetupExitCallback_resource", // Name
       0,                            // Unlimited queue
       1,                            // Only one thread will use this initially
-      [th](Napi::Env) {   // Finalizer used to clean threads up
-        th->join();
+      nullptr,
+      [th](Napi::Env, void*, void*) { // Finalizer used to clean threads up
+        if (th->joinable()) {
+          th->join();
+        }
         delete th;
       });
-  *th = std::thread([tsfn = std::move(tsfn), baton] {
-    auto callback = [](Napi::Env env, Napi::Function cb, ExitEvent *exit_event) {
-      cb.Call({Napi::Number::New(env, exit_event->exit_code)});
-      delete exit_event;
-    };
-
+  thread.release();
+  auto waitForExit = [tsfn, baton] {
     ExitEvent *exit_event = new ExitEvent;
     // Wait for process to complete.
     WaitForSingleObject(baton->hShell, INFINITE);
     {
       std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
-      GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
+      GetExitCodeProcess(baton->hShell, &exit_event->exit_code);
       CloseHandle(baton->hShell);
-      const int id = baton->id;
-      std::erase_if(ptyHandles, [id](const auto& ptyHandle) {
-        return ptyHandle->id == id;
-      });
+      baton->hShell = nullptr;
+      // The console can still have output after this callback. The agent
+      // closes it once its output socket has closed.
+      if (baton->hpc == nullptr) {
+        std::erase_if(ptyHandles, [baton](const auto& ptyHandle) {
+          return ptyHandle.get() == baton;
+        });
+      }
     }
 
-    auto status = tsfn.BlockingCall(exit_event, callback); // In main thread
+    const auto status = tsfn.BlockingCall(exit_event);
     if (status != napi_ok) {
       // The call never reached JS, so `callback` did not run and nothing took
       // ownership of the event.
       delete exit_event;
     }
 
-    // Release exactly once to balance the acquisition made by
-    // ThreadSafeFunction::New, whatever the call returned.
-    //
-    // A failure here is normal rather than exceptional: when the host is
-    // shutting down (window reload, app quit) the environment stops accepting
-    // calls and this thread observes napi_closing. The upstream code answered
-    // that with Napi::Error::Fatal, which aborts the entire process -- so a
-    // shell exiting at the wrong moment took the host down with it. Nothing the
-    // caller did is wrong, so there is nothing to report; let the thread finish
-    // quietly and allow the finalizer to clean up.
+    // napi_closing already releases this thread's acquisition.
+    if (status != napi_closing) {
+      tsfn.Release();
+    }
+  };
+  try {
+    *th = std::thread(std::move(waitForExit));
+  } catch (const std::system_error& error) {
     tsfn.Release();
-  });
+    throw Napi::Error::New(env, error.what());
+  }
 }
 
 Napi::Error errorWithCode(const Napi::CallbackInfo& info, const char* text) {
@@ -167,42 +218,48 @@ HANDLE LoadConptyDll(const Napi::CallbackInfo& info,
                      const bool useConptyDll)
 {
   if (!useConptyDll) {
-    return LoadLibraryExW(L"kernel32.dll", 0, 0);
-  }
-  wchar_t currentDir[MAX_PATH];
-  HMODULE hModule = GetModuleHandleA("conpty.node");
-  if (hModule == NULL) {
-    throw errorWithCode(info, "Failed to get conpty.node module handle");
-  }
-  DWORD result = GetModuleFileNameW(hModule, currentDir, MAX_PATH);
-  if (result == 0) {
-    throw errorWithCode(info, "Failed to get conpty.node module file name");
-  }
-  PathRemoveFileSpecW(currentDir);
-  wchar_t conptyDllPath[MAX_PATH];
-  PathCombineW(conptyDllPath, currentDir, L"conpty\\conpty.dll");
-  if (!path_util::file_exists(conptyDllPath)) {
-    std::wstring errorMessage = L"Cannot find conpty.dll at " + std::wstring(conptyDllPath);
-    std::string errorMessageStr = path_util::wstring_to_string(errorMessage);
-    throw errorWithCode(info, errorMessageStr.c_str());
+    static HMODULE systemConpty = GetModuleHandleW(L"kernel32.dll");
+    return systemConpty;
   }
 
-  return LoadLibraryW(conptyDllPath);
+  // Keep the DLL loaded for the native handles and asynchronous close work.
+  static HMODULE bundledConpty = [&info] {
+    wchar_t currentDir[MAX_PATH];
+    HMODULE hModule = GetModuleHandleA("conpty.node");
+    if (hModule == NULL) {
+      throw errorWithCode(info, "Failed to get conpty.node module handle");
+    }
+    DWORD result = GetModuleFileNameW(hModule, currentDir, MAX_PATH);
+    if (result == 0) {
+      throw errorWithCode(info, "Failed to get conpty.node module file name");
+    }
+    PathRemoveFileSpecW(currentDir);
+    wchar_t conptyDllPath[MAX_PATH];
+    PathCombineW(conptyDllPath, currentDir, L"conpty\\conpty.dll");
+    if (!path_util::file_exists(conptyDllPath)) {
+      std::wstring errorMessage = L"Cannot find conpty.dll at " + std::wstring(conptyDllPath);
+      std::string errorMessageStr = path_util::wstring_to_string(errorMessage);
+      throw errorWithCode(info, errorMessageStr.c_str());
+    }
+    HMODULE library = LoadLibraryW(conptyDllPath);
+    if (library == nullptr) {
+      throw errorWithCode(info, "Failed to load conpty.dll");
+    }
+    return library;
+  }();
+  return bundledConpty;
 }
 
 HRESULT CreateNamedPipesAndPseudoConsole(const Napi::CallbackInfo& info,
                                          COORD size,
                                          DWORD dwFlags,
-                                         HANDLE *phInput,
-                                         HANDLE *phOutput,
-                                         HPCON* phPC,
+                                         pty_baton& baton,
                                          std::wstring& inName,
                                          std::wstring& outName,
                                          const std::wstring& pipeName,
                                          const bool useConptyDll)
 {
   HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
-  DWORD error = GetLastError();
   bool fLoadedDll = hLibrary != nullptr;
   if (fLoadedDll)
   {
@@ -211,22 +268,22 @@ HRESULT CreateNamedPipesAndPseudoConsole(const Napi::CallbackInfo& info,
         useConptyDll ? "ConptyCreatePseudoConsole" : "CreatePseudoConsole");
     if (pfnCreate)
     {
-      if (phPC == NULL || phInput == NULL || phOutput == NULL)
-      {
-        return E_INVALIDARG;
+      baton.closeConsole = (PFNCLOSEPSEUDOCONSOLE)GetProcAddress(
+          (HMODULE)hLibrary, useConptyDll ? "ConptyClosePseudoConsole" : "ClosePseudoConsole");
+      if (!baton.closeConsole) {
+        return HRESULT_FROM_WIN32(GetLastError());
       }
-
-      bool success = createDataServerPipe(true, L"in", phInput, inName, pipeName);
+      bool success = createDataServerPipe(true, L"in", &baton.hIn, inName, pipeName);
       if (!success)
       {
         return HRESULT_FROM_WIN32(GetLastError());
       }
-      success = createDataServerPipe(false, L"out", phOutput, outName, pipeName);
+      success = createDataServerPipe(false, L"out", &baton.hOut, outName, pipeName);
       if (!success)
       {
         return HRESULT_FROM_WIN32(GetLastError());
       }
-      return pfnCreate(size, *phInput, *phOutput, dwFlags, phPC);
+      return pfnCreate(size, baton.hIn, baton.hOut, dwFlags, &baton.hpc);
     }
     else
     {
@@ -288,41 +345,31 @@ static Napi::Value PtyStartProcess(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, why);
   }
 
-  HANDLE hIn, hOut;
-  HPCON hpc;
-  HRESULT hr = CreateNamedPipesAndPseudoConsole(info, {cols, rows}, inheritCursor ? 1/*PSEUDOCONSOLE_INHERIT_CURSOR*/ : 0, &hIn, &hOut, &hpc, inName, outName, pipeName, useConptyDll);
+  auto baton = std::make_unique<pty_baton>(++ptyCounter);
+  try {
+    HRESULT hr = CreateNamedPipesAndPseudoConsole(info, {cols, rows}, inheritCursor ? PSEUDOCONSOLE_INHERIT_CURSOR : 0, *baton, inName, outName, pipeName, useConptyDll);
 
-  // Restore default handling of ctrl+c
-  SetConsoleCtrlHandler(NULL, FALSE);
+    // Restore default handling of ctrl+c
+    SetConsoleCtrlHandler(NULL, FALSE);
 
-  // Set return values
-  marshal = Napi::Object::New(env);
-
-  if (SUCCEEDED(hr)) {
-    // We were able to instantiate a conpty
-    const int ptyId = ++ptyCounter;
-    marshal.Set("pty", Napi::Number::New(env, ptyId));
-    {
-      std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
-      ptyHandles.emplace_back(
-          std::make_unique<pty_baton>(ptyId, hIn, hOut, hpc));
+    if (FAILED(hr)) {
+      throw Napi::Error::New(env, "Cannot launch conpty");
     }
-  } else {
-    throw Napi::Error::New(env, "Cannot launch conpty");
-  }
 
-  std::string inNameStr = path_util::wstring_to_string(inName);
-  if (inNameStr.empty()) {
-    throw Napi::Error::New(env, "Failed to initialize conpty conin");
+    marshal = Napi::Object::New(env);
+    marshal.Set("fd", Napi::Number::New(env, -1));
+    marshal.Set("pty", Napi::Number::New(env, baton->id));
+    marshal.Set("conin", Napi::String::New(env, path_util::wstring_to_string(inName)));
+    marshal.Set("conout", Napi::String::New(env, path_util::wstring_to_string(outName)));
+    std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
+    ptyHandles.emplace_back(std::move(baton));
+  } catch (...) {
+    baton->closePipes();
+    if (baton->hpc != nullptr) {
+      baton->closeConsole(baton->hpc);
+    }
+    throw;
   }
-  std::string outNameStr = path_util::wstring_to_string(outName);
-  if (outNameStr.empty()) {
-    throw Napi::Error::New(env, "Failed to initialize conpty conout");
-  }
-
-  marshal.Set("fd", Napi::Number::New(env, -1));
-  marshal.Set("conin", Napi::String::New(env, inNameStr));
-  marshal.Set("conout", Napi::String::New(env, outNameStr));
   return marshal;
 }
 
@@ -385,16 +432,17 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Invalid pty handle");
   }
 
-  ConnectNamedPipe(handle->hIn, nullptr);
-  ConnectNamedPipe(handle->hOut, nullptr);
+  for (HANDLE pipe : {handle->hIn, handle->hOut}) {
+    if (!ConnectNamedPipe(pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+      throw errorWithCode(info, "ConnectNamedPipe failed");
+    }
+  }
 
-  // Close hIn/hOut on every exit so a throw doesn't leak the named-pipe server handles.
-  auto closePipeHandles = [handle]() {
-    CloseHandle(handle->hIn);
-    CloseHandle(handle->hOut);
-    handle->hIn = nullptr;
-    handle->hOut = nullptr;
-  };
+  PFNRELEASEPSEUDOCONSOLE releaseConsole = nullptr;
+  if (useConptyDll) {
+    releaseConsole = (PFNRELEASEPSEUDOCONSOLE)GetProcAddress(
+        (HMODULE)LoadConptyDll(info, true), "ConptyReleasePseudoConsole");
+  }
 
   // Attach the pseudoconsole to the client application we're creating
   STARTUPINFOEXW siEx{0};
@@ -412,7 +460,6 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
   fSuccess = InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, &size);
   if (!fSuccess) {
     Napi::Error error = errorWithCode(info, "InitializeProcThreadAttributeList failed");
-    closePipeHandles();
     throw error;
   }
   fSuccess = UpdateProcThreadAttribute(siEx.lpAttributeList,
@@ -425,7 +472,6 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
   if (!fSuccess) {
     Napi::Error error = errorWithCode(info, "UpdateProcThreadAttribute failed");
     DeleteProcThreadAttributeList(siEx.lpAttributeList);
-    closePipeHandles();
     throw error;
   }
 
@@ -445,22 +491,13 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
   if (!fSuccess) {
     Napi::Error error = errorWithCode(info, "Cannot create process");
     DeleteProcThreadAttributeList(siEx.lpAttributeList);
-    closePipeHandles();
     throw error;
   }
 
   DeleteProcThreadAttributeList(siEx.lpAttributeList);
 
-  HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
-  bool fLoadedDll = hLibrary != nullptr;
-  if (useConptyDll && fLoadedDll)
-  {
-    PFNRELEASEPSEUDOCONSOLE const pfnReleasePseudoConsole = (PFNRELEASEPSEUDOCONSOLE)GetProcAddress(
-      (HMODULE)hLibrary, "ConptyReleasePseudoConsole");
-    if (pfnReleasePseudoConsole)
-    {
-      pfnReleasePseudoConsole(handle->hpc);
-    }
+  if (releaseConsole) {
+    releaseConsole(handle->hpc);
   }
 
   // Update handle
@@ -469,9 +506,16 @@ static Napi::Value PtyConnect(const Napi::CallbackInfo& info) {
   // Close the thread handle to avoid resource leak
   CloseHandle(piClient.hThread);
   // Close the input read and output write handle of the pseudoconsole
-  closePipeHandles();
+  handle->closePipes();
 
-  SetupExitCallback(env, exitCallback, handle);
+  try {
+    SetupExitCallback(env, exitCallback, handle);
+  } catch (...) {
+    TerminateProcess(handle->hShell, 1);
+    CloseHandle(handle->hShell);
+    handle->hShell = nullptr;
+    throw;
+  }
 
   // Return
   auto marshal = Napi::Object::New(env);
@@ -627,50 +671,28 @@ static Napi::Value PtyKill(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Usage: pty.kill(id, useConptyDll)");
   }
 
-  int id = info[0].As<Napi::Number>().Int32Value();
-  const bool useConptyDll = info[1].As<Napi::Boolean>().Value();
+  const int id = info[0].As<Napi::Number>().Int32Value();
+  std::unique_ptr<CloseConptyWorker> closer;
+  {
+    std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
+    pty_baton* handle = get_pty_baton(lock, id);
+    if (handle == nullptr || handle->hpc == nullptr) {
+      return env.Undefined();
+    }
 
-  std::lock_guard<std::mutex> lock(g_ptyHandlesMutex);
-  pty_baton* handle = get_pty_baton(lock, id);
-
-  if (handle != nullptr && handle->hpc != nullptr) {
-    HANDLE hLibrary = LoadConptyDll(info, useConptyDll);
-    bool fLoadedDll = hLibrary != nullptr;
-    if (fLoadedDll)
-    {
-      PFNCLOSEPSEUDOCONSOLE const pfnClosePseudoConsole = (PFNCLOSEPSEUDOCONSOLE)GetProcAddress(
-        (HMODULE)hLibrary,
-        useConptyDll ? "ConptyClosePseudoConsole" : "ClosePseudoConsole");
-      if (pfnClosePseudoConsole)
-      {
-        const HPCON hpc = handle->hpc;
-        handle->hpc = nullptr;
-        pfnClosePseudoConsole(hpc);
-      }
-    }
-    // Defensive: if PtyConnect was never called (or failed before closing the
-    // pipe handles), release the named pipe server handles here.
-    if (handle->hIn != nullptr) {
-      CloseHandle(handle->hIn);
-      handle->hIn = nullptr;
-    }
-    if (handle->hOut != nullptr) {
-      CloseHandle(handle->hOut);
-      handle->hOut = nullptr;
-    }
-    if (useConptyDll && handle->hShell != nullptr) {
-      TerminateProcess(handle->hShell, 1);
-    }
-    // Connected batons remain owned by their exit callback, which still needs
-    // hShell and must deliver the process's final exit code. Without a process
-    // there is no callback, so retire the closed registry entry here.
-    if (handle->hpc == nullptr && handle->hShell == nullptr) {
+    // Take the console from the registry before queuing the close. A late
+    // connection or a second kill then sees a retired session immediately.
+    handle->closePipes();
+    closer = std::make_unique<CloseConptyWorker>(env, *handle);
+    if (handle->hShell == nullptr) {
       std::erase_if(ptyHandles, [id](const auto& ptyHandle) {
         return ptyHandle->id == id;
       });
     }
   }
 
+  closer->Queue();
+  closer.release();
   return env.Undefined();
 }
 
