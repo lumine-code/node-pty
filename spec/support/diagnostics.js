@@ -2,7 +2,11 @@
  * Copyright (c) 2026, lumine-code (MIT License).
  */
 
+// ConPTY workers inherit --require. Their lifecycle belongs to the code
+// under test and must not register hooks or write host diagnostics.
+if (!require('node:worker_threads').isMainThread) return;
 const fs = require('node:fs');
+const { beforeEach, afterEach } = require('node:test');
 let activeSpec = null;
 
 function record(event, details) {
@@ -13,18 +17,13 @@ function record(event, details) {
   fs.writeSync(1, `\n[node-pty:test] ${line}`);
 }
 
-jasmine.getEnv().addReporter({
-  specStarted(result) {
-    activeSpec = result.fullName;
-    record('specStarted', { spec: activeSpec });
-  },
-  specDone(result) {
-    record('specDone', { spec: result.fullName, status: result.status, failures: result.failedExpectations });
-    activeSpec = null;
-  },
-  jasmineDone(result) {
-    record('jasmineDone', { status: result.overallStatus, failures: result.failedExpectations });
-  }
+beforeEach(t => {
+  activeSpec = t.fullName;
+  record('specStarted', { spec: activeSpec });
+});
+afterEach(t => {
+  record('specDone', { spec: t.fullName, passed: t.passed, error: t.error?.stack });
+  activeSpec = null;
 });
 
 // These listeners observe failure without handling or swallowing it. A native

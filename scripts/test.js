@@ -15,14 +15,18 @@ for (const file of [stdout, stderr, trace]) {
   fs.writeFileSync(file, '');
 }
 
-// Keep the Jasmine host's original exit status: npm reduces a Windows native
-// abort to exit 1 and its progress dots cannot identify the interrupted spec.
+// Run tests in the observed child itself. An extra worker process would
+// collapse a Windows native abort into the runner's generic exit code 1.
 const child = spawn(process.execPath, [
   '--report-on-fatalerror',
   '--report-uncaught-exception',
   `--report-directory=${directory}`,
-  path.resolve(__dirname, '../node_modules/jasmine/bin/jasmine.js'),
-  ...process.argv.slice(2)
+  '--test',
+  '--test-isolation=none',
+  '--test-timeout=120000',
+  '--require', './spec/support/diagnostics.js',
+  ...process.argv.slice(2),
+  'lib/*.test.js'
 ], {
   cwd: path.resolve(__dirname, '..'),
   env: { ...process.env, NODE_ENV: 'test', NODE_PTY_TEST_TRACE: trace },
@@ -53,6 +57,6 @@ child.on('close', (code, signal) => {
     arch: process.arch
   };
   fs.writeFileSync(path.join(directory, 'exit.json'), JSON.stringify(result, null, 2));
-  fs.writeSync(2, `\nnode-pty Jasmine child exit: ${JSON.stringify(result)}\n`);
+  fs.writeSync(2, `\nnode-pty test child exit: ${JSON.stringify(result)}\n`);
   process.exitCode = code === 0 && signal === null ? 0 : 1;
 });

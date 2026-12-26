@@ -2,7 +2,8 @@
  * Copyright (c) 2019, Microsoft Corporation (MIT License).
  */
 
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import { EventEmitter2 } from './eventEmitter2';
 
 describe('EventEmitter2', () => {

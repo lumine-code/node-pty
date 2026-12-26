@@ -3,7 +3,8 @@
  * Copyright (c) 2018, Microsoft Corporation (MIT License).
  */
 
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import { Socket } from 'net';
 import { EventEmitter2, IEvent } from './eventEmitter2';
 import { argsToCommandLine, IWindowsPtyAgentOptions, WindowsPtyAgent } from './windowsPtyAgent';
@@ -133,18 +134,18 @@ if (process.platform === 'win32') {
   });
 
   describe('WindowsPtyAgent', () => {
-    it('closes a connected system console through its native session handle once', () => {
+    it('closes a connected system console through its native session handle once', (t) => {
       // This fixture owns no console or process. Stub both legacy operations
       // so a regression cannot enumerate or signal any host process.
-      const lookup = jasmine.createSpy('console lookup').and.resolveTo([]);
-      const signalProcess = spyOn(process, 'kill').and.stub();
-      const nativeKill = jasmine.createSpy('native close');
+      const lookup = t.mock.fn(async () => []);
+      const signalProcess = t.mock.method(process, 'kill', () => true);
+      const nativeKill = t.mock.fn();
       const term: any = Object.create(WindowsPtyAgent.prototype);
       term._isClosed = false;
       term._useConptyDll = false;
       term._innerPid = 123;
-      term._inSocket = { readable: true, destroy: jasmine.createSpy('input close') };
-      term._outSocket = { readable: true, resume: jasmine.createSpy('output drain') };
+      term._inSocket = { readable: true, destroy: t.mock.fn() };
+      term._outSocket = { readable: true, resume: t.mock.fn() };
       term._pty = 1;
       term._ptyNative = { kill: nativeKill };
       term._getConsoleProcessList = lookup;
@@ -152,9 +153,9 @@ if (process.platform === 'win32') {
       term.kill();
       term.kill();
 
-      assert.deepStrictEqual(nativeKill.calls.allArgs(), [[1, false]]);
-      assert.strictEqual(lookup.calls.count(), 0);
-      assert.strictEqual(signalProcess.calls.count(), 0);
+      assert.deepStrictEqual(nativeKill.mock.calls.map(call => call.arguments), [[1, false]]);
+      assert.strictEqual(lookup.mock.callCount(), 0);
+      assert.strictEqual(signalProcess.mock.callCount(), 0);
     });
 
     [false, true].forEach(useConptyDll => {
@@ -167,36 +168,36 @@ if (process.platform === 'win32') {
           );
         }
 
-        it('blocks operations immediately after kill while the exit notification is pending', () => {
+        it('blocks operations immediately after kill while the exit notification is pending', (t) => {
           const connection = new TestConoutConnection();
           const term = createAgent(connection);
           const native: IConptyNative = loadNativeModule('conpty').module;
           // Observe the JS boundary without passing a closed handle to native code
           // when this regression is run against an older implementation.
-          const resize = spyOn(native, 'resize').and.stub();
-          const clear = spyOn(native, 'clear').and.stub();
-          const reparent = spyOn(native, 'reparent').and.stub();
+          const resize = t.mock.method(native, 'resize', () => {});
+          const clear = t.mock.method(native, 'clear', () => {});
+          const reparent = t.mock.method(native, 'reparent', () => false);
           try {
             term.kill();
             assert.strictEqual(term.exitCode, undefined, 'closing must not invent a process exit notification');
             assert.throws(() => term.resize(90, 40), /Cannot resize a pty that has already exited/);
             term.clear();
             assert.strictEqual(term.setParentWindow(Buffer.alloc(process.arch === 'ia32' ? 4 : 8)), false);
-            assert.strictEqual(resize.calls.count(), 0);
-            assert.strictEqual(clear.calls.count(), 0);
-            assert.strictEqual(reparent.calls.count(), 0);
+            assert.strictEqual(resize.mock.callCount(), 0);
+            assert.strictEqual(clear.mock.callCount(), 0);
+            assert.strictEqual(reparent.mock.callCount(), 0);
           } finally {
             term.inSocket.destroy();
             term.outSocket.destroy();
           }
         });
 
-        it('retires an unconnected session once and ignores late worker callbacks', () => {
+        it('retires an unconnected session once and ignores late worker callbacks', (t) => {
           const connection = new TestConoutConnection();
           const term = createAgent(connection);
           const native: IConptyNative = loadNativeModule('conpty').module;
-          const kill = spyOn(native, 'kill').and.callThrough();
-          const connect = spyOn(native, 'connect').and.callThrough();
+          const kill = t.mock.method(native, 'kill');
+          const connect = t.mock.method(native, 'connect');
           let errors = 0;
           term.onError(() => errors++);
           try {
@@ -204,8 +205,8 @@ if (process.platform === 'win32') {
             term.kill();
             connection.fireReady();
             connection.fireError(new Error('late worker error'));
-            assert.strictEqual(kill.calls.count(), 1);
-            assert.strictEqual(connect.calls.count(), 0);
+            assert.strictEqual(kill.mock.callCount(), 1);
+            assert.strictEqual(connect.mock.callCount(), 0);
             assert.strictEqual(connection.connectSocketCallCount, 0);
             assert.strictEqual(connection.isDisposed, true);
             assert.strictEqual(term.inSocket.destroyed, true);
@@ -230,7 +231,7 @@ if (process.platform === 'win32') {
           assert.throws(() => native.connect(term.pty, 'cmd.exe', process.cwd(), [], useConptyDll, () => {}), /Invalid pty handle/);
         });
 
-        it('preserves the process exit callback after closing a connected session once', async () => {
+        it('preserves the process exit callback after closing a connected session once', async (t) => {
           const term = createAgent();
           // WindowsTerminal consumes this stream. A direct agent fixture must
           // drain it too: unread output can hold EOF and the close event even
@@ -238,7 +239,7 @@ if (process.platform === 'win32') {
           term.outSocket.resume();
           const native: IConptyNative = loadNativeModule('conpty').module;
           const nativeKill = native.kill.bind(native);
-          const kill = spyOn(native, 'kill').and.callThrough();
+          const kill = t.mock.method(native, 'kill');
           const closed = new Promise<void>((resolve, reject) => {
             term.outSocket.once('close', resolve);
             term.onError(reject);
@@ -250,8 +251,8 @@ if (process.platform === 'win32') {
             assert.strictEqual(term.exitCode, undefined, 'the native callback must still supply the exit code');
             assert.throws(() => term.resize(90, 40), /Cannot resize a pty that has already exited/);
             term.clear();
-            await pollUntil(() => kill.calls.count() === 1, 10000, 10);
-            assert.strictEqual(kill.calls.count(), 1);
+            await pollUntil(() => kill.mock.callCount() === 1, 10000, 10);
+            assert.strictEqual(kill.mock.callCount(), 1);
             // Exercise the native guards as well as the agent's closed state.
             nativeKill(term.pty, useConptyDll);
             native.resize(term.pty, 90, 40, useConptyDll);
@@ -267,10 +268,10 @@ if (process.platform === 'win32') {
           }
         });
 
-        it('keeps final output and the real exit code when the process finishes naturally', async () => {
+        it('keeps final output and the real exit code when the process finishes naturally', async (t) => {
           const term = createAgent(undefined, '/d /c echo lifecycle-final-marker & exit /b 37');
           const native: IConptyNative = loadNativeModule('conpty').module;
-          const kill = spyOn(native, 'kill').and.callThrough();
+          const kill = t.mock.method(native, 'kill');
           let output = '';
           term.outSocket.on('data', data => output += data);
           try {
@@ -280,11 +281,11 @@ if (process.platform === 'win32') {
             });
             assert.ok(output.includes('lifecycle-final-marker'), output);
             assert.strictEqual(term.exitCode, 37);
-            assert.deepStrictEqual(kill.calls.allArgs(), [[term.pty, useConptyDll]]);
+            assert.deepStrictEqual(kill.mock.calls.map(call => call.arguments), [[term.pty, useConptyDll]]);
             term.kill();
             term.kill();
             term.clear();
-            assert.strictEqual(kill.calls.count(), 1);
+            assert.strictEqual(kill.mock.callCount(), 1);
             assert.throws(() => term.resize(90, 40), /Cannot resize a pty that has already exited/);
           } finally {
             term.kill();
@@ -376,7 +377,7 @@ if (process.platform === 'win32') {
         assert.strictEqual(errorCount, 0);
       });
 
-      it('should defer conptyNative.connect() until worker is ready', function (done) {
+      it('should defer conptyNative.connect() until worker is ready', function (t, done) {
 
         const term = new WindowsPtyAgent(
           'cmd.exe',
@@ -407,7 +408,7 @@ if (process.platform === 'win32') {
         });
       });
 
-      it('should successfully spawn a process after deferred connection', function (done) {
+      it('should successfully spawn a process after deferred connection', function (t, done) {
 
         const term = new WindowsPtyAgent(
           'cmd.exe',
@@ -434,7 +435,7 @@ if (process.platform === 'win32') {
         }, 2000);
       });
 
-      it('should allow async work between construction and connection (non-blocking)', function (done) {
+      it('should allow async work between construction and connection (non-blocking)', function (t, done) {
 
         // Track the sequence of events to verify non-blocking behavior
         const events: string[] = [];

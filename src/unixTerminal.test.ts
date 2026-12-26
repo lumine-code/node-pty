@@ -3,7 +3,8 @@
  * Copyright (c) 2018, Microsoft Corporation (MIT License).
  */
 
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it, afterEach } from 'node:test';
 import * as cp from 'child_process';
 import * as path from 'path';
 import * as tty from 'tty';
@@ -23,8 +24,9 @@ if (process.platform !== 'win32') {
 
   describe('UnixTerminal', () => {
     describe('Constructor', () => {
-      it('should set a valid pts name', () => {
+      it('should set a valid pts name', (t) => {
         const term = new UnixTerminal('/bin/bash', [], {});
+        t.after(() => term.kill());
         let regExp: RegExp | undefined;
         if (process.platform === 'linux') {
           // https://linux.die.net/man/4/pts
@@ -42,7 +44,7 @@ if (process.platform !== 'win32') {
     });
 
     describe('PtyForkEncodingOption', () => {
-      it('should default to utf8', (done) => {
+      it('should default to utf8', (t, done) => {
         const term = new UnixTerminal('/bin/bash', [ '-c', `cat "${FIXTURES_PATH}"` ]);
         term.on('data', (data) => {
           assert.strictEqual(typeof data, 'string');
@@ -50,7 +52,7 @@ if (process.platform !== 'win32') {
           done();
         });
       });
-      it('should return a Buffer when encoding is null', (done) => {
+      it('should return a Buffer when encoding is null', (t, done) => {
         const term = new UnixTerminal('/bin/bash', [ '-c', `cat "${FIXTURES_PATH}"` ], {
           encoding: null
         });
@@ -62,7 +64,7 @@ if (process.platform !== 'win32') {
           done();
         });
       });
-      it('should support other encodings', (done) => {
+      it('should support other encodings', (t, done) => {
         const text = 'test æ!';
         const term = new UnixTerminal(undefined, ['-c', 'echo "' + text + '"'], {
           encoding: 'base64'
@@ -89,7 +91,7 @@ if (process.platform !== 'win32') {
         }
       });
 
-      it('should open a pty with access to a master and slave socket', (done) => {
+      it('should open a pty with access to a master and slave socket', (t, done) => {
         term = UnixTerminal.open({});
 
         let slavebuf = '';
@@ -116,7 +118,7 @@ if (process.platform !== 'win32') {
     });
     describe('close', () => {
       const term = new UnixTerminal('node');
-      it('should exit when terminal is destroyed programmatically', (done) => {
+      it('should exit when terminal is destroyed programmatically', (t, done) => {
         term.on('exit', (code, signal) => {
           assert.strictEqual(code, 0);
           assert.strictEqual(signal, constants.signals.SIGHUP);
@@ -126,7 +128,7 @@ if (process.platform !== 'win32') {
       });
     });
     describe('signals in parent and child', () => {
-      it('SIGINT - custom in parent and child', done => {
+      it('SIGINT - custom in parent and child', (t, done) => {
         // this test is cumbersome - we have to run it in a sub process to
         // see behavior of SIGINT handlers
         const data = `
@@ -166,7 +168,7 @@ if (process.platform !== 'win32') {
           done();
         });
       });
-      it('SIGINT - custom in parent, default in child', done => {
+      it('SIGINT - custom in parent, default in child', (t, done) => {
         // this tests the original idea of the signal(...) change in pty.cc:
         // to make sure the SIGINT handler of a pty child is reset to default
         // and does not interfere with the handler in the parent
@@ -207,7 +209,7 @@ if (process.platform !== 'win32') {
           done();
         });
       });
-      it('SIGHUP default (child only)', done => {
+      it('SIGHUP default (child only)', (t, done) => {
         const term = new UnixTerminal('node', [ '-e', `
         console.log('ready');
         setTimeout(()=>console.log('timeout'), 200);`
@@ -226,7 +228,7 @@ if (process.platform !== 'win32') {
           done();
         });
       });
-      it('SIGUSR1 - custom in parent and child', done => {
+      it('SIGUSR1 - custom in parent and child', (t, done) => {
         let pHandlerCalled = 0;
         const handleSigUsr = function(h: any): any {
           return function(): void {
@@ -262,7 +264,7 @@ if (process.platform !== 'win32') {
     });
     describe('spawn', () => {
       if (process.platform === 'linux') {
-        it('should not leak pty file descriptors to child processes', (done) => {
+        it('should not leak pty file descriptors to child processes', (t, done) => {
           // Spawn 3 ptys - the 3rd should not see FDs from the first two
           const gap: number[] = [];
           for (let i = 0; i < 256; i++) {
@@ -302,25 +304,25 @@ if (process.platform !== 'win32') {
         });
       }
       if (process.platform === 'darwin') {
-        it('should hide the native spawn helper until it runs the requested process', () => {
+        it('should hide the native spawn helper until it runs the requested process', (t) => {
           const term: UnixTerminalType = Object.create(UnixTerminal.prototype);
           Object.defineProperty(term, '_fd', { value: 1 });
           Object.defineProperty(term, '_file', { value: '/bin/echo' });
-          const foreground = spyOn(loadNativeModule('pty').module, 'process');
+          const foreground = t.mock.method(loadNativeModule('pty').module, 'process');
           for (const title of ['spawn-helper', 'spawn_helper', 'kernel_task']) {
-            foreground.and.returnValue(title);
+            foreground.mock.mockImplementation(() => title);
             assert.strictEqual(term.process, '/bin/echo');
           }
-          foreground.and.returnValue('Python');
+          foreground.mock.mockImplementation(() => 'Python');
           assert.strictEqual(term.process, 'Python');
         });
-        it('should return the name of the process', (done) => {
+        it('should return the name of the process', (t, done) => {
           const term = new UnixTerminal('/bin/echo');
           assert.strictEqual(term.process, '/bin/echo');
           term.on('exit', () => done());
           term.destroy();
         });
-        it('should return the name of the sub process', (done) => {
+        it('should return the name of the sub process', (t, done) => {
           const data = `
           var pty = require('./lib/index');
           var ptyProcess = pty.spawn('zsh', ['-c', 'python3'], {
@@ -354,7 +356,7 @@ if (process.platform !== 'win32') {
             done();
           });
         });
-        it('should close on exec', (done) => {
+        it('should close on exec', (t, done) => {
           const data = `
           var pty = require('./lib/index');
           var ptyProcess = pty.spawn('node', ['-e', 'setTimeout(() => console.log("hello from terminal"), 300);']);
@@ -375,7 +377,7 @@ if (process.platform !== 'win32') {
               sub = data.toString().split(' ')[1].slice(0, -1);
               try {
                 fs.statSync(`/proc/${sub}/fd/${readFd}`);
-                done.fail('not reachable');
+                assert.fail('The descriptor must be closed on exec');
               } catch (error) {
                 assert.notStrictEqual((error as NodeJS.ErrnoException).message.indexOf('ENOENT'), -1);
               }
@@ -452,21 +454,21 @@ if (process.platform !== 'win32') {
           );
         });
       }
-      it('should handle exec() errors', (done) => {
+      it('should handle exec() errors', (t, done) => {
         const term = new UnixTerminal('/bin/bogus.exe', []);
         term.on('exit', (code, signal) => {
           assert.strictEqual(code, 1);
           done();
         });
       });
-      it('should handle chdir() errors', (done) => {
+      it('should handle chdir() errors', (t, done) => {
         const term = new UnixTerminal('/bin/echo', [], { cwd: '/nowhere' });
         term.on('exit', (code, signal) => {
           assert.strictEqual(code, 1);
           done();
         });
       });
-      it('should not leak child process', (done) => {
+      it('should not leak child process', (t, done) => {
         const count = cp.execSync('ps -ax | grep node | wc -l');
         const term = new UnixTerminal('node', [ '-e', `
           console.log('ready');

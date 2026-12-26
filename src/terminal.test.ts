@@ -3,7 +3,8 @@
  * Copyright (c) 2018, Microsoft Corporation (MIT License).
  */
 
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import { Terminal } from './terminal';
 import { Socket } from 'net';
 
@@ -53,7 +54,7 @@ class TestTerminal extends Terminal {
 }
 
 describe('Terminal', () => {
-  it('returns false for parent-window requests on unsupported backends', function (done) {
+  it('returns false for parent-window requests on unsupported backends', function (t, done) {
     const term = new terminalConstructor(SHELL, [], { useConptyDll: false });
     term.once('exit', () => done());
     try {
@@ -96,8 +97,9 @@ describe('Terminal', () => {
   });
 
   describe('automatic flow control', () => {
-    it('should respect ctor flow control options', () => {
+    it('should respect ctor flow control options', (t) => {
       const pty = new terminalConstructor(SHELL, [], {handleFlowControl: true, flowControlPause: 'abc', flowControlResume: '123'});
+      t.after(() => pty.kill());
       assert.equal(pty.handleFlowControl, true);
       assert.equal((pty as any)._flowControlPause, 'abc');
       assert.equal((pty as any)._flowControlResume, '123');

@@ -2,7 +2,8 @@
  * Copyright (c) 2026, lumine-code (MIT License).
  */
 
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import { execFile } from 'child_process';
 import * as path from 'path';
 
@@ -21,7 +22,7 @@ const ITERATIONS = 10;
 // between a successful BlockingCall and its Release). It is kept as a cheap
 // guard on the shutdown path, not as a reproducer.
 describe('Environment teardown', () => {
-  it('should exit cleanly when a pty is still alive', function (done: DoneFn): void {
+  it('should exit cleanly when a pty is still alive', function (t, done): void {
 
     const isWindows = process.platform === 'win32';
     const script = [
@@ -44,7 +45,7 @@ describe('Environment teardown', () => {
       execFile(process.execPath, ['-e', script], options, (err, stdout, stderr) => {
         if (err) {
           const detail = (err as NodeJS.ErrnoException & { code?: number | string, signal?: string });
-          done.fail(new Error(
+          done(new Error(
             `child exited abnormally (code=${detail.code}, signal=${detail.signal}): ${String(stderr).trim()}`
           ));
           return;
@@ -70,12 +71,12 @@ if (process.platform === 'win32') {
     describe(`Windows process cleanup (useConptyDll = ${useConptyDll})`, () => {
       const UTILS = path.join(__dirname, 'utils.js');
 
-      function assertNaturalShutdown(script: string, done: DoneFn): void {
+      function assertNaturalShutdown(script: string, done: (error?: Error) => void): void {
         // Let Node exit on its own: forcing process.exit would conceal leaked
         // ConPTY output workers and their referenced MessagePorts.
         execFile(process.execPath, ['-e', script], { timeout: 10000, windowsHide: true }, (err, stdout, stderr) => {
           if (err) {
-            done.fail(new Error(`PTY cleanup did not finish naturally: ${err.message}\nstdout: ${stdout}\nstderr: ${stderr}`));
+            done(new Error(`PTY cleanup did not finish naturally: ${err.message}\nstdout: ${stdout}\nstderr: ${stderr}`));
             return;
           }
           assert.ok(String(stdout).includes('cleanup-complete'), String(stdout));
@@ -83,7 +84,7 @@ if (process.platform === 'win32') {
         });
       }
 
-      function assertConnectedShutdown(commandLine: string, closeOnData: boolean, done: DoneFn): void {
+      function assertConnectedShutdown(commandLine: string, closeOnData: boolean, done: (error?: Error) => void): void {
         const script = [
           `const assert = require('node:assert/strict');`,
           `const pty = require(${JSON.stringify(INDEX)});`,
@@ -99,15 +100,15 @@ if (process.platform === 'win32') {
         assertNaturalShutdown(script, done);
       }
 
-      it('releases output workers after natural completion without losing final output', (done: DoneFn) => {
+      it('releases output workers after natural completion without losing final output', (t, done) => {
         assertConnectedShutdown('/d /c echo cleanup-final-marker & exit /b 37', false, done);
       });
 
-      it('releases output workers after closing a connected terminal', (done: DoneFn) => {
+      it('releases output workers after closing a connected terminal', (t, done) => {
         assertConnectedShutdown('/d /q', true, done);
       });
 
-      it('cancels spawning and releases the worker when killed or destroyed before connection', (done: DoneFn) => {
+      it('cancels spawning and releases the worker when killed or destroyed before connection', (t, done) => {
         const script = [
           `const assert = require('node:assert/strict');`,
           `const pty = require(${JSON.stringify(INDEX)});`,
@@ -135,7 +136,7 @@ if (process.platform === 'win32') {
         assertNaturalShutdown(script, done);
       });
 
-      it('discards queued input when closed after connection but before receiving output', (done: DoneFn) => {
+      it('discards queued input when closed after connection but before receiving output', (t, done) => {
         const script = [
           `const assert = require('node:assert/strict');`,
           `const pty = require(${JSON.stringify(INDEX)});`,

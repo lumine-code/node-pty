@@ -4,154 +4,54 @@
  */
 
 import * as fs from 'fs';
-import * as assert from 'assert';
+import * as assert from 'node:assert/strict';
+import { describe, it, afterEach } from 'node:test';
 import { WindowsTerminal } from './windowsTerminal';
 import * as path from 'path';
 import psList from 'ps-list';
 import { IWindowsPtyForkOptions } from './interfaces';
 
-interface IProcessState {
-  // Whether the PID must exist or must not exist
-  [pid: number]: boolean;
-}
-
-interface IWindowsProcessTreeResult {
-  name: string;
-  pid: number;
-}
-
-function pollForProcessState(desiredState: IProcessState, intervalMs: number = 100, timeoutMs: number = 2000): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let tries = 0;
-    const interval = setInterval(() => {
-      psList({ all: true }).then(ps => {
-        let success = true;
-        const pids = Object.keys(desiredState).map(k => parseInt(k, 10));
-        console.log('expected pids', JSON.stringify(pids));
-        pids.forEach(pid => {
-          if (desiredState[pid]) {
-            if (!ps.some(p => p.pid === pid)) {
-              console.log(`pid ${pid} does not exist`);
-              success = false;
-            }
-          } else {
-            if (ps.some(p => p.pid === pid)) {
-              console.log(`pid ${pid} still exists`);
-              success = false;
-            }
-          }
-        });
-        if (success) {
-          clearInterval(interval);
-          resolve();
-          return;
-        }
-        tries++;
-        if (tries * intervalMs >= timeoutMs) {
-          clearInterval(interval);
-          const processListing = pids.map(k => `${k}: ${desiredState[k]}`).join('\n');
-          assert.fail(`Bad process state, expected:\n${processListing}`);
-          resolve();
-        }
-      }).catch(error => {
-        clearInterval(interval);
-        reject(error);
-      });
-    }, intervalMs);
-  });
-}
-
-function pollForProcessTreeSize(getProcessIds: () => number[] | undefined, size: number, intervalMs: number = 100, timeoutMs: number = 2000): Promise<IWindowsProcessTreeResult[]> {
-  return new Promise<IWindowsProcessTreeResult[]>((resolve, reject) => {
-    let tries = 0;
-    const interval = setInterval(() => {
-      psList({ all: true }).then(ps => {
-        // A stale PPID can name an unrelated process after Windows reuses an ID.
-        // The fixture processes report their own identities through this PTY.
-        const processIds = getProcessIds();
-        const list = (processIds || []).flatMap(pid =>
-          ps.filter(p => p.pid === pid).map(p => ({ name: p.name, pid: p.pid }))
-        );
-        console.log('list', JSON.stringify(list));
-        const success = list.length === size;
-        if (success) {
-          clearInterval(interval);
-          resolve(list);
-          return;
-        }
-        tries++;
-        if (tries * intervalMs >= timeoutMs) {
-          clearInterval(interval);
-          assert.fail(`Bad process state, expected: ${size}, actual: ${list.length}`);
-        }
-      }).catch(error => {
-        clearInterval(interval);
-        reject(error);
-      });
-    }, intervalMs);
-  });
-}
-
 if (process.platform === 'win32') {
   [false, true].forEach((useConptyDll) => {
     describe(`WindowsTerminal (useConptyDll = ${useConptyDll})`, () => {
       describe('kill', () => {
-        it('should not crash parent process', function (done) {
+        it('should not crash parent process', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', [], { useConptyDll });
           term.on('exit', () => done());
           term.kill();
         });
-        it('should kill the process tree', async function (): Promise<void> {
+        it('should kill the process tree', async t => {
           const term = new WindowsTerminal('cmd.exe', ['/d', '/q'], { useConptyDll });
-          const socket = (term as any)._socket;
           let output = '';
           const onData = (data: string): void => { output += data; };
           term.on('data', onData);
           const exited = new Promise<void>(resolve => term.once('exit', () => resolve()));
           try {
-            await new Promise<void>(resolve => {
-              let started = false;
-              const startPolling = (): void => {
-                if (started) {
-                  return;
-                }
-                if (term.pid === 0) {
-                  setTimeout(startPolling, 50);
-                  return;
-                }
-                started = true;
-                resolve();
-              };
-              if (term.pid > 0) {
-                startPolling();
-              } else {
-                socket.once('ready_datapipe', () => setTimeout(startPolling, 50));
-              }
-            });
+            await t.waitFor(() => assert.ok(term.pid > 0), { timeout: 10000 });
             // Start the same three-process chain without a user shell profile.
             term.write('powershell.exe -NoLogo -NoProfile\r');
             term.write('[Console]::WriteLine("LUMINE_TREE_POWERSHELL=" + $PID)\r');
             term.write(`node.exe -i -e "console.log('LUMINE_TREE_NODE=' + process.pid + ':' + process.ppid)"\r`);
-            console.log('start poll for tree size');
-            const list = await pollForProcessTreeSize(() => {
+            // Wait for the shell chain to identify itself before querying the process table.
+            // A stale PPID can name an unrelated process after Windows reuses an ID.
+            const ids = await t.waitFor(() => {
               const powershell = /LUMINE_TREE_POWERSHELL=(\d+)/.exec(output);
               const node = /LUMINE_TREE_NODE=(\d+):(\d+)/.exec(output);
-              if (!powershell || !node) {
-                return undefined;
-              }
+              assert.ok(powershell && node, 'Waiting for the PowerShell and Node process IDs');
               assert.strictEqual(Number(node[2]), Number(powershell[1]));
               return [term.pid, Number(powershell[1]), Number(node[1])];
-            }, 3, 500, 5000);
-            assert.strictEqual(list[0].name.toLowerCase(), 'cmd.exe');
-            assert.strictEqual(list[1].name.toLowerCase(), 'powershell.exe');
-            assert.strictEqual(list[2].name.toLowerCase(), 'node.exe');
-            const desiredState: IProcessState = {};
-            desiredState[list[0].pid] = false;
-            desiredState[list[1].pid] = false;
-            desiredState[list[2].pid] = false;
+            }, { timeout: 30000 });
+            await t.waitFor(async () => {
+              const processes = await psList({ all: true });
+              const names = ids.map(id => processes.find(p => p.pid === id)?.name.toLowerCase());
+              assert.deepEqual(names, ['cmd.exe', 'powershell.exe', 'node.exe']);
+            }, { interval: 500, timeout: 5000 });
             term.kill();
             await exited;
-            await pollForProcessState(desiredState, 1000, 5000);
+            await t.waitFor(async () => {
+              const processes = await psList({ all: true });
+              assert.deepEqual(processes.filter(p => ids.includes(p.pid)).map(p => p.pid), []);
+            }, { interval: 1000, timeout: 5000 });
           } finally {
             term.removeListener('data', onData);
             term.kill();
@@ -161,7 +61,7 @@ if (process.platform === 'win32') {
       });
 
       describe('pid', () => {
-        it('should be 0 before ready and set after ready_datapipe (issue #763)', function (done) {
+        it('should be 0 before ready and set after ready_datapipe (issue #763)', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', '/c echo test', { useConptyDll });
           let exited = false;
           term.once('exit', () => { exited = true; });
@@ -194,7 +94,7 @@ if (process.platform === 'win32') {
       });
 
       describe('resize', () => {
-        it('should throw a non-native exception when resizing an invalid value', function(done) {
+        it('should throw a non-native exception when resizing an invalid value', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', [], { useConptyDll });
           assert.throws(() => term.resize(-1, -1));
           assert.throws(() => term.resize(0, 0));
@@ -204,7 +104,7 @@ if (process.platform === 'win32') {
           });
           term.kill();
         });
-        it('should throw a non-native exception when resizing a killed terminal', function(done) {
+        it('should throw a non-native exception when resizing a killed terminal', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', [], { useConptyDll });
           (<any>term)._defer(() => {
             term.once('exit', () => {
@@ -217,7 +117,7 @@ if (process.platform === 'win32') {
       });
 
       describe('Args as CommandLine', () => {
-        it('should not fail running a file containing a space in the path', function (done) {
+        it('should not fail running a file containing a space in the path', function (t, done) {
           const spaceFolder = path.resolve(__dirname, '..', 'fixtures', 'space folder');
           if (!fs.existsSync(spaceFolder)) {
             fs.mkdirSync(spaceFolder);
@@ -244,7 +144,7 @@ if (process.platform === 'win32') {
       });
 
       describe('env', () => {
-        it('should set environment variables of the shell', function (done) {
+        it('should set environment variables of the shell', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', '/C echo %FOO%', { useConptyDll, env: { FOO: 'BAR' }});
           let result = '';
           term.on('data', (data) => {
@@ -258,7 +158,7 @@ if (process.platform === 'win32') {
       });
 
       describe('connect failure', () => {
-        it('should emit exit instead of an uncaught exception when CreateProcessW fails', function (done) {
+        it('should emit exit instead of an uncaught exception when CreateProcessW fails', function (t, done) {
           // Must exist (startProcess validates that) but not be a valid executable.
           const notAnExe = path.join(__dirname, '..', 'package.json');
           const term = new WindowsTerminal(notAnExe, [], { useConptyDll });
@@ -271,7 +171,7 @@ if (process.platform === 'win32') {
       });
 
       describe('On close', () => {
-        it('should return process zero exit codes', function (done) {
+        it('should return process zero exit codes', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', '/C exit', { useConptyDll });
           term.on('exit', (code) => {
             assert.strictEqual(code, 0);
@@ -279,7 +179,7 @@ if (process.platform === 'win32') {
           });
         });
 
-        it('should return process non-zero exit codes', function (done) {
+        it('should return process non-zero exit codes', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', '/C exit 2', { useConptyDll });
           term.on('exit', (code) => {
             assert.strictEqual(code, 2);
@@ -289,7 +189,7 @@ if (process.platform === 'win32') {
       });
 
       describe('Write', () => {
-        it('should accept input', function (done) {
+        it('should accept input', function (t, done) {
           const term = new WindowsTerminal('cmd.exe', '', { useConptyDll });
           term.write('exit\r');
           term.on('exit', () => {
@@ -328,7 +228,7 @@ if (process.platform === 'win32') {
           const ptys = started.splice(0);
           ptys.forEach(pty => pty.kill());
           await Promise.all(ptys.map(pty => pty.exited));
-        }, 30000);
+        }, { timeout: 30000 });
 
         function readWindows(term: WindowsTerminal): Promise<{ console: bigint, rootOwner: bigint }> {
           return new Promise((resolve, reject) => {
@@ -364,15 +264,15 @@ if (process.platform === 'win32') {
           return handle;
         }
 
-        it('sets the console owner when requested immediately after spawn', async () => {
+        it('sets the console owner when requested immediately after spawn', { timeout: 60000 }, async () => {
           const hostWindow = await startHostWindow();
           const term = startPty('powershell.exe', rootOwnerArgs(0));
           assert.strictEqual(term.setParentWindow(toHandle(hostWindow)), useConptyDll);
           const windows = await readWindows(term);
           assert.strictEqual(windows.rootOwner, useConptyDll ? hostWindow : windows.console);
-        }, 60000);
+        });
 
-        it('changes the console owner while the shell is running', async () => {
+        it('changes the console owner while the shell is running', { timeout: 60000 }, async () => {
           const hostWindow = await startHostWindow();
           const term = startPty('powershell.exe', rootOwnerArgs(3000));
           let sent: boolean | undefined;
@@ -380,7 +280,7 @@ if (process.platform === 'win32') {
           const windows = await readWindows(term);
           assert.strictEqual(sent, useConptyDll);
           assert.strictEqual(windows.rootOwner, useConptyDll ? hostWindow : windows.console);
-        }, 60000);
+        });
 
         it('does not send a parent-window request after closing', async () => {
           const term = startPty('cmd.exe', []);
@@ -403,7 +303,7 @@ if (process.platform === 'win32') {
       });
 
       describe('Regression for #921', () => {
-        it('should not crash with concurrent kills while resizing/clearing/reparenting', function (done) {
+        it('should not crash with concurrent kills while resizing/clearing/reparenting', function (t, done) {
           const N = 30;
           const terms: WindowsTerminal[] = [];
           let ready = 0;
@@ -414,15 +314,7 @@ if (process.platform === 'win32') {
               clearInterval(spamInterval);
               spamInterval = undefined;
             }
-            if (err) {
-
-              done.fail(err);
-
-            } else {
-
-              done();
-
-            }
+            done(err);
           };
           const startRace = (): void => {
             spamInterval = setInterval(() => {
